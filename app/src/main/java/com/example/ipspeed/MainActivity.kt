@@ -2105,6 +2105,15 @@ open class MainActivity : Activity() {
                         .toList()
                     connectivityCandidatesByIP = candidates.associateBy { it.ip }
                     if (!isOfficialMode) {
+                        if (exitCode != 0) {
+                            runOnUiThread {
+                                if (generation != testGeneration) return@runOnUiThread
+                                process = null
+                                resultsView.text = "连通性检测异常退出（代码 $exitCode），本次个性优选已停止。"
+                                status.text = "状态：连通性检测异常退出，已停止本次个性优选"
+                            }
+                            return@submit
+                        }
                         val filteredCandidates = candidates
                             .filter { it.colo.equals(requestedPersonalDataCenter, ignoreCase = true) }
                             .sortedWith(compareBy<OfficialCandidate> { it.latencyMs }.thenBy { it.ip })
