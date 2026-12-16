@@ -131,6 +131,8 @@ open class MainActivity : Activity() {
     private var officialDataCenterScroll: ScrollView? = null
     private var officialViewToggleButton: Button? = null
     private var officialQualifiedByDataCenter: Map<String, List<OfficialCandidate>> = emptyMap()
+    private var connectivityCandidatesByIP: Map<String, OfficialCandidate> = emptyMap()
+    private lateinit var personalDataCenterInput: EditText
     private lateinit var targetInput: EditText
     private lateinit var targetPresetSpinner: Spinner
     private var updatingTargetPreset = false
@@ -810,7 +812,13 @@ open class MainActivity : Activity() {
         }
         val startColumn = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         startColumn.addView(button(if (isOfficialMode) "开始连通性测试" else "开始测速") {
-            if (isOfficialMode) startTest(connectivityOnly = true) else startTest()
+            if (isOfficialMode) {
+                startTest(connectivityOnly = true)
+            } else if (::personalDataCenterInput.isInitialized && personalDataCenterInput.text.toString().isNotBlank()) {
+                startTest(connectivityOnly = true)
+            } else {
+                startTest()
+            }
         }, LinearLayout.LayoutParams(-1, -2))
         if (isOfficialMode) {
             officialAutoSpeedCheck = CheckBox(this).apply {
@@ -872,6 +880,33 @@ open class MainActivity : Activity() {
             dataCenterRow.addView(officialDataCenterInput, LinearLayout.LayoutParams(0, -2, 1f))
             optionRow.addView(dataCenterRow, LinearLayout.LayoutParams(0, -2, 1f))
             root.addView(optionRow, LinearLayout.LayoutParams(-1, -2))
+        } else {
+            val dataCenterRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            dataCenterRow.addView(label("数据中心", 16f).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), dp(4), dp(4))
+            }, LinearLayout.LayoutParams(-2, -2))
+            personalDataCenterInput = edit(
+                "留空不启用过滤，例如 LAX",
+                prefs.getString("personal_data_center_filter", "").orEmpty()
+            ).apply {
+                textSize = 15f
+                setSingleLine(true)
+                gravity = Gravity.CENTER_VERTICAL or Gravity.END
+                setPadding(paddingLeft, paddingTop, 0, paddingBottom)
+                addTextChangedListener(object : android.text.TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                    override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                        prefs.edit().putString("personal_data_center_filter", s?.toString().orEmpty()).apply()
+                    }
+                    override fun afterTextChanged(s: android.text.Editable?) {}
+                })
+            }
+            dataCenterRow.addView(personalDataCenterInput, LinearLayout.LayoutParams(0, -2, 1f))
+            root.addView(dataCenterRow, LinearLayout.LayoutParams(-1, -2))
         }
 
         val resultHeaderRow = LinearLayout(this).apply {
@@ -1777,6 +1812,9 @@ open class MainActivity : Activity() {
             return
         }
         val autoTargetSelected = currentTargetPreset() == "auto"
+        val requestedPersonalDataCenter = if (!isOfficialMode && ::personalDataCenterInput.isInitialized) {
+            personalDataCenterInput.text.toString().trim().uppercase(Locale.ROOT)
+        } else ""
         val requiresISP = autoTargetSelected && !connectivityOnly
         val configuredTarget = if (autoTargetSelected) autoTargetLabel else targetInput.text.toString().trim()
         val capEnabled = downloadCapEnabledCheck.isChecked
@@ -1868,6 +1906,7 @@ open class MainActivity : Activity() {
         val savedGeoRows = geoRowsByIP.toMap()
         val savedCountryCodes = countryCodesByIP.toMap()
         testFuture = executor.submit {
+            var personalFollowUpIPs: List<String>? = null
             val sourceLog = StringBuilder()
             val runGeoRows = linkedMapOf<String, String>()
             val runCountryCodes = linkedMapOf<String, String>()
@@ -1899,7 +1938,11 @@ open class MainActivity : Activity() {
                 val mergedIPs = linkedSetOf<String>()
                 if (selectedIPs != null) {
                     mergedIPs.addAll(selectedIPs.take(topN))
-                    sourceLog.append("官方优选：使用当前数据中心已通过连通性测试的合格 IP，按低延迟 IP 数量设置选择 ${mergedIPs.size} 个进行测速；跳过重复连通性测试\n")
+                    if (isOfficialMode) {
+                        sourceLog.append("官方优选：使用当前数据中心已通过连通性测试的合格 IP，按低延迟 IP 数量设置选择 ${mergedIPs.size} 个进行测速；跳过重复连通性测试\n")
+                    } else {
+                        sourceLog.append("个性优选：全部 IP 连通性检测完成后，仅保留数据中心 $requestedPersonalDataCenter 的测通 IP；共 ${mergedIPs.size} 个，接下来执行原有测速逻辑；跳过重复连通性检测\n")
+                    }
                 } else if (isOfficialMode) {
                     val rangesFile = File(filesDir, "cloudflare_ipv4_ranges.txt")
                     var refreshed = false
@@ -1999,7 +2042,7 @@ open class MainActivity : Activity() {
                 val finalIPs = parseImported(mergedIPs.joinToString("\n"), false).first
                 ipFile.writeText(finalIPs.joinToString("\n") + "\n")
                 if (selectedIPs != null) {
-                    val candidatesByIP = officialQualifiedByDataCenter.values.flatten().associateBy { it.ip }
+                    val candidatesByIP = connectivityCandidatesByIP
                     val metadata = org.json.JSONObject()
                     finalIPs.forEach { ip ->
                         val candidate = candidatesByIP[ip] ?: return@forEach
@@ -2060,6 +2103,31 @@ open class MainActivity : Activity() {
                         }
                         .distinctBy { it.ip }
                         .toList()
+                    connectivityCandidatesByIP = candidates.associateBy { it.ip }
+                    if (!isOfficialMode) {
+                        val filteredCandidates = candidates
+                            .filter { it.colo.equals(requestedPersonalDataCenter, ignoreCase = true) }
+                            .sortedWith(compareBy<OfficialCandidate> { it.latencyMs }.thenBy { it.ip })
+                        if (filteredCandidates.isEmpty()) {
+                            runOnUiThread {
+                                if (generation != testGeneration) return@runOnUiThread
+                                process = null
+                                resultsView.text = "全部 IP 已完成连通性检测，但没有找到数据中心 $requestedPersonalDataCenter 的测通 IP。\n本次个性优选已停止。"
+                                status.text = "状态：未找到数据中心 $requestedPersonalDataCenter，已停止本次个性优选"
+                                Toast.makeText(this@MainActivity, "未找到数据中心：$requestedPersonalDataCenter，本次个性优选已停止", Toast.LENGTH_LONG).show()
+                            }
+                            return@submit
+                        }
+                        connectivityCandidatesByIP = filteredCandidates.associateBy { it.ip }
+                        personalFollowUpIPs = filteredCandidates.map { it.ip }
+                        runOnUiThread {
+                            if (generation != testGeneration) return@runOnUiThread
+                            process = null
+                            status.text = "状态：数据中心过滤完成；${filteredCandidates.size} 个测通 IP，准备进入原有测速逻辑"
+                            resultsView.text = "全部 IP 已完成连通性检测。\n指定数据中心：$requestedPersonalDataCenter\n保留测通 IP：${filteredCandidates.size} 个\n即将按原有个性优选逻辑继续测速。"
+                        }
+                        return@submit
+                    }
                     runOnUiThread {
                             if (generation != testGeneration) return@runOnUiThread
                         process = null
@@ -2168,12 +2236,21 @@ open class MainActivity : Activity() {
                     resultsView.text = if (requiresISP) "运营商识别失败，无法获取运营商信息，已停止测速。\n$detail" else e.toString()
                 }
             } finally {
+                val shouldContinueWithFilteredIPs = generation == testGeneration && personalFollowUpIPs != null
                 if (generation == testGeneration) {
                     testActive = false
                     process = null
                     testFuture = null
+                    releaseTestTask(this@MainActivity)
                 }
-                releaseTestTask(this@MainActivity)
+                if (shouldContinueWithFilteredIPs) {
+                    val filteredIPs = personalFollowUpIPs.orEmpty()
+                    runOnUiThread {
+                        if (generation != testGeneration || testActive || process != null) return@runOnUiThread
+                        status.text = "状态：数据中心过滤完成，开始执行原有测速逻辑"
+                        startTest(selectedIPs = filteredIPs)
+                    }
+                }
             }
         }
     }
